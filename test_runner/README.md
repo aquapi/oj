@@ -1,0 +1,15 @@
+Concurrent test runner.
+
+Build (requires [Zig](https://ziglang.org/) 0.17):
+```sh
+zig build
+```
+
+CLI usage:
+```sh
+./zig-out/bin/test_runner [tests_dir] [timeout_in_seconds] [...argv]
+
+# run test for ../python3 generated tests
+cd ../python3
+../test_runner/zig-out/bin/test_runner .tests 3 python3 main.py
+```
