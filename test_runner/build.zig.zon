@@ -1,6 +1,6 @@
 .{
     .name = .test_runner,
-    .version = "0.0.2",
+    .version = "0.0.3",
     .fingerprint = 0x6ef28c10dfb895c2,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{

@@ -20,13 +20,6 @@ var dir_iter: struct {
 
     iter: Io.Dir.Iterator,
     mutex: Io.Mutex = .init,
-
-    pub fn next(self: *Self) Io.Dir.Iterator.Error!?Io.Dir.Entry {
-        try self.mutex.lock(io);
-        defer self.mutex.unlock(io);
-
-        return try self.iter.next(io);
-    }
 } = undefined;
 
 var timeout: Io.Duration = undefined;
@@ -71,48 +64,64 @@ const Test = struct {
         timeout: anyerror!void,
     };
     fn run(self: *Self) Io.Cancelable!void {
-        errdefer {
-            self.input_file.close(io);
-            self.output_file.close(io);
+        {
+            // only run if this scope is cancelled
+            errdefer {
+                self.input_file.close(io);
+                self.output_file.close(io);
 
-            self.arena.deinit();
+                self.arena.deinit();
+            }
+
+            var result: Result = .ERR;
+
+            var select_buf: [2]SelectResult = undefined;
+            var select: Io.Select(SelectResult) = .init(io, &select_buf);
+            defer select.cancelDiscard();
+
+            select.concurrent(.done, test_runner.runTest, .{ self.arena.allocator(), io, self.input_file, self.output_file, argv.items }) catch unreachable;
+            select.concurrent(.timeout, Io.sleep, .{ io, timeout, .awake }) catch unreachable;
+
+            switch (try select.await()) {
+                .done => |res| {
+                    result = if (res catch return) .AC else .WA;
+                },
+                .timeout => {
+                    result = .TLE;
+                },
+            }
+
+            debug.print("{s} {s}\n", .{ @tagName(result), self.output_name[0 .. self.output_name.len - ".out".len] });
+            _ = stats.getPtr(result).fetchAdd(1, .acq_rel);
+            _ = total_tests.fetchAdd(1, .acq_rel);
         }
 
-        var result: Result = .ERR;
-
-        var select_buf: [2]SelectResult = undefined;
-        var select: Io.Select(SelectResult) = .init(io, &select_buf);
-        defer select.cancelDiscard();
-
-        select.concurrent(.done, test_runner.runTest, .{ self.arena.allocator(), io, self.input_file, self.output_file, argv.items }) catch unreachable;
-        select.concurrent(.timeout, Io.sleep, .{ io, timeout, .awake }) catch unreachable;
-
-        switch (try select.await()) {
-            .done => |res| {
-                result = if (res catch return) .AC else .WA;
-            },
-            .timeout => {
-                result = .TLE;
-            },
-        }
-
-        debug.print("{s} {s}\n", .{ @tagName(result), self.output_name[0 .. self.output_name.len - ".out".len] });
-        _ = stats.getPtr(result).fetchAdd(1, .acq_rel);
-        _ = total_tests.fetchAdd(1, .acq_rel);
-
-        // close this test resources and reinit a new test
+        // close this test resources and find a new test to run
         self.input_file.close(io);
         self.output_file.close(io);
-
         self.arena.deinit();
 
-        // find next available entry to run
-        while (dir_iter.next() catch return error.Canceled) |entry| {
-            if (!mem.endsWith(u8, entry.name, ".in")) continue;
+        // lock until next entry is found
+        // release the mutex on error.Canceled
+        {
+            try dir_iter.mutex.lock(io);
+            errdefer dir_iter.mutex.unlock(io);
 
-            self.init(entry.name) catch return error.Canceled;
-            try self.run();
-            return;
+            while (dir_iter.iter.next(io) catch return error.Canceled) |entry| {
+                if (!mem.endsWith(u8, entry.name, ".in")) continue;
+
+                self.init(entry.name) catch return error.Canceled;
+
+                // manually unlock if successfully
+                dir_iter.mutex.unlock(io);
+
+                // don't double unlock the mutex
+                self.run() catch return;
+                return;
+            }
+
+            // trigger errdefer
+            return error.Canceled;
         }
     }
 };
@@ -161,15 +170,22 @@ pub fn main(init: std.process.Init.Minimal) !void {
     defer group.cancel(io);
 
     // spawn [concurrency] units
-    while (remaining_concurrency > 0) : (remaining_concurrency -= 1) {
-        if (try dir_iter.next()) |entry| {
-            if (!mem.endsWith(u8, entry.name, ".in")) continue;
+    {
+        // lock until all initial entries are found
+        // and assigned a concurrency unit
+        try dir_iter.mutex.lock(io);
+        defer dir_iter.mutex.unlock(io);
 
-            const ptr = try gpa.create(Test);
-            try Test.init(ptr, entry.name);
+        while (remaining_concurrency > 0) : (remaining_concurrency -= 1) {
+            if (try dir_iter.iter.next(io)) |entry| {
+                if (!mem.endsWith(u8, entry.name, ".in")) continue;
 
-            group.async(io, Test.run, .{ptr});
-        } else break;
+                const ptr = try gpa.create(Test);
+                try Test.init(ptr, entry.name);
+
+                group.async(io, Test.run, .{ptr});
+            } else break;
+        }
     }
 
     try group.await(io);
