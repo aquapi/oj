@@ -37,9 +37,8 @@ jobs:
         run: zig build test --summary all
 
       - name: Build
-        run: zig build -Dtarget=${{ matrix.target }}
+        run: zig build -Dtarget=${{ matrix.target }} -Doptimize=safe
 
-      # zipped by the action; the .exe and .pdb exist only on Windows
       - uses: actions/upload-artifact@v7
         with:
           name: test-runner-${{ matrix.name }}

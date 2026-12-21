@@ -15,9 +15,21 @@ var gpa: mem.Allocator = undefined;
 var io: Io = undefined;
 
 var dir: Io.Dir = undefined;
+var dir_iter: struct {
+    const Self = @This();
+
+    iter: Io.Dir.Iterator,
+    mutex: Io.Mutex = .init,
+
+    pub fn next(self: *Self) Io.Dir.Iterator.Error!?Io.Dir.Entry {
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+
+        return try self.iter.next(io);
+    }
+} = undefined;
 
 var timeout: Io.Duration = undefined;
-var semaphore: Io.Semaphore = undefined;
 
 var argv: ArrayList([:0]const u8) = .empty;
 
@@ -29,29 +41,29 @@ const Test = struct {
 
     pub const Result = enum { AC, WA, TLE, ERR };
 
+    arena: heap.ArenaAllocator,
     output_name: []const u8,
     input_file: Io.File,
     output_file: Io.File,
 
-    result: Result align(atomic.cache_line) = .ERR,
-
     const InitError = mem.Allocator.Error || Io.File.OpenError;
-    fn init(input_name: []const u8) InitError!*Self {
-        var self = try gpa.create(Self);
+    fn init(self: *Self, input_name: []const u8) InitError!void {
         errdefer gpa.destroy(self);
 
-        self.output_name = try gpa.print("{s}out", .{input_name[0 .. input_name.len - "in".len]});
-        errdefer gpa.free(self.output_name);
+        var arena: heap.ArenaAllocator = .init(gpa);
+        errdefer arena.deinit();
 
-        self.input_file = try dir.openFile(io, input_name, .{});
-        errdefer self.input_file.close(io);
+        const arena_gpa = arena.allocator();
 
-        self.output_file = try dir.openFile(io, self.output_name, .{});
-        errdefer self.output_file.close(io);
+        const input_file = try dir.openFile(io, input_name, .{});
+        errdefer input_file.close(io);
 
-        _ = total_tests.fetchAdd(1, .acq_rel);
+        const output_name = try arena_gpa.print("{s}out", .{input_name[0 .. input_name.len - "in".len]});
 
-        return self;
+        const output_file = try dir.openFile(io, output_name, .{});
+        errdefer output_file.close(io);
+
+        self.* = .{ .arena = arena, .output_name = output_name, .input_file = input_file, .output_file = output_file };
     }
 
     const SelectResult = union(enum) {
@@ -59,48 +71,65 @@ const Test = struct {
         timeout: anyerror!void,
     };
     fn run(self: *Self) Io.Cancelable!void {
-        try semaphore.wait(io);
-        defer semaphore.post(io);
-
-        defer {
-            debug.print("{s} {s}\n", .{ @tagName(self.result), self.output_name[0 .. self.output_name.len - ".out".len] });
-            _ = stats.getPtr(self.result).fetchAdd(1, .acq_rel);
-
-            gpa.free(self.output_name);
+        errdefer {
             self.input_file.close(io);
             self.output_file.close(io);
 
-            gpa.destroy(self);
+            self.arena.deinit();
         }
 
-        var arena: heap.ArenaAllocator = .init(gpa);
-        defer arena.deinit();
+        var result: Result = .ERR;
 
         var select_buf: [2]SelectResult = undefined;
         var select: Io.Select(SelectResult) = .init(io, &select_buf);
         defer select.cancelDiscard();
 
-        select.concurrent(.done, test_runner.runTest, .{ arena.allocator(), io, self.input_file, self.output_file, argv.items }) catch unreachable;
+        select.concurrent(.done, test_runner.runTest, .{ self.arena.allocator(), io, self.input_file, self.output_file, argv.items }) catch unreachable;
         select.concurrent(.timeout, Io.sleep, .{ io, timeout, .awake }) catch unreachable;
 
         switch (try select.await()) {
             .done => |res| {
-                self.result = if (res catch return) .AC else .WA;
+                result = if (res catch return) .AC else .WA;
             },
             .timeout => {
-                self.result = .TLE;
+                result = .TLE;
             },
+        }
+
+        debug.print("{s} {s}\n", .{ @tagName(result), self.output_name[0 .. self.output_name.len - ".out".len] });
+        _ = stats.getPtr(result).fetchAdd(1, .acq_rel);
+        _ = total_tests.fetchAdd(1, .acq_rel);
+
+        // close this test resources and reinit a new test
+        self.input_file.close(io);
+        self.output_file.close(io);
+
+        self.arena.deinit();
+
+        // find next available entry to run
+        while (dir_iter.next() catch return error.Canceled) |entry| {
+            if (!mem.endsWith(u8, entry.name, ".in")) continue;
+
+            self.init(entry.name) catch return error.Canceled;
+            try self.run();
+            return;
         }
     }
 };
+
+pub const zio_options: zio.Options = .{ .scheduling = .pinned };
 
 pub fn main(init: std.process.Init.Minimal) !void {
     // init resources
     gpa = heap.smp_allocator;
 
-    var runtime = try zio.Runtime.init(gpa, .{});
-    defer runtime.deinit();
-    io = runtime.io();
+    // var io_runtime: Io.Evented = undefined;
+    // try io_runtime.init(gpa, .{});
+    //  defer io_runtime.deinit();
+
+    var io_runtime = try zio.Runtime.init(gpa, .{});
+    defer io_runtime.deinit();
+    io = io_runtime.io();
 
     var stdout_buf: [1024]u8 = undefined;
     var stdout_writer = Io.File.stdout().writer(io, &stdout_buf);
@@ -118,21 +147,29 @@ pub fn main(init: std.process.Init.Minimal) !void {
     timeout = .fromSeconds(try fmt.parseUnsigned(u8, args.next() orelse return error.MissingTestTimeout, 10));
 
     // concurrency
-    semaphore = .{ .permits = try fmt.parseUnsigned(usize, args.next() orelse return error.MissingTestConcurrency, 10) };
+    var remaining_concurrency = try fmt.parseUnsigned(usize, args.next() orelse return error.MissingTestConcurrency, 10);
 
     // run command
+    defer argv.deinit(gpa);
     try argv.append(gpa, args.next() orelse return error.MissingTestCommand);
     while (args.next()) |arg| try argv.append(gpa, arg);
 
     // run
-    var dir_iter = dir.iterate();
+    dir_iter = .{ .iter = dir.iterateAssumeFirstIteration() };
 
     var group: Io.Group = .init;
     defer group.cancel(io);
 
-    while (try dir_iter.next(io)) |entry| {
-        if (!mem.endsWith(u8, entry.name, ".in")) continue;
-        group.async(io, Test.run, .{try Test.init(entry.name)});
+    // spawn [concurrency] units
+    while (remaining_concurrency > 0) : (remaining_concurrency -= 1) {
+        if (try dir_iter.next()) |entry| {
+            if (!mem.endsWith(u8, entry.name, ".in")) continue;
+
+            const ptr = try gpa.create(Test);
+            try Test.init(ptr, entry.name);
+
+            group.async(io, Test.run, .{ptr});
+        } else break;
     }
 
     try group.await(io);
