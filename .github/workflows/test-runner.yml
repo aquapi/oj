@@ -2,8 +2,9 @@ name: test_runner
 
 on:
   push:
-    branches: [main]
-    paths: ["test_runner/**", ".github/workflows/test-runner.yml"]
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-*"
 
 permissions:
   contents: read
@@ -32,9 +33,13 @@ jobs:
         with:
           version: 0.17.1
 
+      - name: Test
+        run: zig build test --summary all
+
       - name: Build
         run: zig build -Dtarget=${{ matrix.target }}
 
+      # each file needs a unique name: unarchived artifacts are named after the file
       - name: Rename
         run: |
           ext=""
