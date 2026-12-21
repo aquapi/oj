@@ -1,0 +1,48 @@
+name: test_runner
+
+on:
+  push:
+    branches: [main]
+    paths: ["test_runner/**", ".github/workflows/test-runner.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macos-arm64, target: aarch64-macos }
+          - { name: windows-x64, target: x86_64-windows }
+          - { name: linux-x64-musl, target: x86_64-linux-musl }
+          - { name: linux-arm64-musl, target: aarch64-linux-musl }
+          - { name: linux-x64-glibc, target: x86_64-linux-gnu.2.28 }
+          - { name: linux-arm64-glibc, target: aarch64-linux-gnu.2.28 }
+    defaults:
+      run:
+        working-directory: test_runner
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Build
+        run: zig build -Dtarget=${{ matrix.target }}
+
+      - name: Rename
+        run: |
+          ext=""
+          if [[ "${{ matrix.name }}" == windows-* ]]; then ext=".exe"; fi
+          mv "zig-out/bin/test_runner$ext" "test_runner-${{ matrix.name }}$ext"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: test_runner/test_runner-${{ matrix.name }}*
+          archive: false
+          if-no-files-found: error
