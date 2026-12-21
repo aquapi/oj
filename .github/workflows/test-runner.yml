@@ -39,13 +39,12 @@ jobs:
       - name: Build
         run: zig build -Dtarget=${{ matrix.target }}
 
-      - name: Build
-        run: zig build -Dtarget=${{ matrix.target }} -Dexe-name=test-runner-${{ matrix.name }}
-
+      # zipped by the action; the .exe and .pdb exist only on Windows
       - uses: actions/upload-artifact@v7
         with:
-          path: test_runner/zig-out/bin/test-runner-${{ matrix.name }}*
-          archive: false
+          name: test-runner-${{ matrix.name }}
+          path: |
+            test_runner/zig-out/bin/test_runner*
           if-no-files-found: error
 
   release:
@@ -59,6 +58,7 @@ jobs:
         with:
           path: test_runner/dist
           merge-multiple: true
+          skip-decompress: true
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
