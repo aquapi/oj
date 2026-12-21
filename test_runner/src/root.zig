@@ -16,7 +16,7 @@ const ProcessResult = union(enum) {
     timed_out: Io.Cancelable!void,
 };
 
-pub const TestError = Io.Cancelable || process.SpawnError || Io.File.OpenError || mem.Allocator.Error || process.Child.WaitError || Io.Reader.StreamRemainingError;
+pub const TestError = Io.Cancelable || process.SpawnError || process.Child.WaitError || Io.Reader.StreamRemainingError;
 pub fn runTest(gpa: mem.Allocator, io: Io, input: Io.File, expected_output: Io.File, argv: []const []const u8) TestError!bool {
     var proc = try process.spawn(io, .{
         .argv = argv,

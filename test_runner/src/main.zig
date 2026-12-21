@@ -11,24 +11,66 @@ const ArrayList = std.ArrayList;
 const zio = @import("zio");
 const test_runner = @import("test_runner");
 
+var gpa: mem.Allocator = undefined;
+var io: Io = undefined;
+
+var dir: Io.Dir = undefined;
+
+var timeout: Io.Duration = undefined;
+var semaphore: Io.Semaphore = undefined;
+
+var argv: ArrayList([:0]const u8) = .empty;
+
+var stats: EnumArray(Test.Result, atomic.Value(usize)) = .initFill(.init(0));
+var total_tests: atomic.Value(usize) = .init(0);
+
 const Test = struct {
+    const Self = @This();
+
     pub const Result = enum { AC, WA, TLE, ERR };
 
+    output_name: []const u8,
     input_file: Io.File,
     output_file: Io.File,
 
-    // avoid false sharing (hopefully)
-    result: Result align(atomic.cache_line) = undefined,
+    result: Result align(atomic.cache_line) = .ERR,
+
+    const InitError = mem.Allocator.Error || Io.File.OpenError;
+    fn init(input_name: []const u8) InitError!*Self {
+        var self = try gpa.create(Self);
+        errdefer gpa.destroy(self);
+
+        self.output_name = try gpa.print("{s}out", .{input_name[0 .. input_name.len - "in".len]});
+        errdefer gpa.free(self.output_name);
+
+        self.input_file = try dir.openFile(io, input_name, .{});
+        errdefer self.input_file.close(io);
+
+        self.output_file = try dir.openFile(io, self.output_name, .{});
+        errdefer self.output_file.close(io);
+
+        _ = total_tests.fetchAdd(1, .acq_rel);
+
+        return self;
+    }
 
     const SelectResult = union(enum) {
         done: anyerror!bool,
         timeout: anyerror!void,
     };
+    fn run(self: *Self) Io.Cancelable!void {
+        try semaphore.wait(io);
+        defer semaphore.post(io);
 
-    fn run(self: *@This()) Io.Cancelable!void {
         defer {
+            debug.print("{s} {s}\n", .{ @tagName(self.result), self.output_name[0 .. self.output_name.len - ".out".len] });
+            _ = stats.getPtr(self.result).fetchAdd(1, .acq_rel);
+
+            gpa.free(self.output_name);
             self.input_file.close(io);
             self.output_file.close(io);
+
+            gpa.destroy(self);
         }
 
         var arena: heap.ArenaAllocator = .init(gpa);
@@ -43,10 +85,7 @@ const Test = struct {
 
         switch (try select.await()) {
             .done => |res| {
-                self.result = if (res catch {
-                    self.result = .ERR;
-                    return;
-                }) .AC else .WA;
+                self.result = if (res catch return) .AC else .WA;
             },
             .timeout => {
                 self.result = .TLE;
@@ -54,11 +93,6 @@ const Test = struct {
         }
     }
 };
-
-var gpa: mem.Allocator = undefined;
-var io: Io = undefined;
-var timeout: Io.Duration = undefined;
-var argv: ArrayList([:0]const u8) = .empty;
 
 pub fn main(init: std.process.Init.Minimal) !void {
     // init resources
@@ -77,47 +111,32 @@ pub fn main(init: std.process.Init.Minimal) !void {
     _ = args.skip();
 
     // test directory
-    const dir = try Io.Dir.cwd().openDir(io, args.next() orelse return error.MissingTestDirectory, .{ .iterate = true });
+    dir = try Io.Dir.cwd().openDir(io, args.next() orelse return error.MissingTestDirectory, .{ .iterate = true });
     defer dir.close(io);
 
     // timeout in seconds
     timeout = .fromSeconds(try fmt.parseUnsigned(u8, args.next() orelse return error.MissingTestTimeout, 10));
 
+    // concurrency
+    semaphore = .{ .permits = try fmt.parseUnsigned(usize, args.next() orelse return error.MissingTestConcurrency, 10) };
+
     // run command
-    defer argv.deinit(gpa);
     try argv.append(gpa, args.next() orelse return error.MissingTestCommand);
     while (args.next()) |arg| try argv.append(gpa, arg);
 
-    // find every input file
-    var tests: ArrayList(Test) = .empty;
-    defer tests.deinit(gpa);
-
-    var dir_iter = dir.iterate();
-    while (try dir_iter.next(io)) |entry| {
-        if (!mem.endsWith(u8, entry.name, ".in")) continue;
-
-        const output_file_name = try gpa.print("{s}out", .{entry.name[0 .. entry.name.len - 2]});
-        defer gpa.free(output_file_name);
-
-        try tests.append(gpa, .{ .input_file = try dir.openFile(io, entry.name, .{}), .output_file = try dir.openFile(io, output_file_name, .{}) });
-    }
-
     // run
+    var dir_iter = dir.iterate();
+
     var group: Io.Group = .init;
     defer group.cancel(io);
 
-    for (tests.items) |*self|
-        group.async(io, Test.run, .{self});
+    while (try dir_iter.next(io)) |entry| {
+        if (!mem.endsWith(u8, entry.name, ".in")) continue;
+        group.async(io, Test.run, .{try Test.init(entry.name)});
+    }
 
     try group.await(io);
 
-    // print stats
-    var stats: EnumArray(Test.Result, usize) = .initFill(0);
-    for (tests.items, 1..) |case, i| {
-        debug.print("{d} {s}\n", .{ i, @tagName(case.result) });
-        stats.getPtr(case.result).* += 1;
-    }
-
-    try stdout.print("{d}/{d} {d}/{d}/{d}", .{ stats.get(.AC), tests.items.len, stats.get(.WA), stats.get(.TLE), stats.get(.ERR) });
+    try stdout.print("{d}/{d} {d}/{d}/{d}", .{ stats.get(.AC).raw, total_tests.raw, stats.get(.WA).raw, stats.get(.TLE).raw, stats.get(.ERR).raw });
     try stdout.flush();
 }

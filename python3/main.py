@@ -11,6 +11,7 @@ def main():
 
     cur_sum = 0
     for j in range(len(arr)):
+        # add prev sum
         target_sum = cur_sum + k
         if target_sum not in mp:
             mp[target_sum] = j
