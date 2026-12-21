@@ -23,7 +23,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(lib);
 
     const exe = b.addExecutable(.{
-        .name = "test_runner",
+        .name = b.option([]const u8, "exe-name", "Executable name") orelse "test_runner",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
