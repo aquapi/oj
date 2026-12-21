@@ -11,5 +11,6 @@ CLI usage:
 
 # run test for ../python3 generated tests
 cd ../python3
-../test_runner/zig-out/bin/test_runner .tests 3 8 python3 main.py
+python3 generate_tests.py
+../test_runner/zig-out/bin/test_runner .tests 3 8 python3 target.py
 ```

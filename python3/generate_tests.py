@@ -3,7 +3,34 @@ import os
 import random
 import sys
 
-from main import main
+
+# longest continuous subarray with sum equals k
+def solve():
+    _, k = map(int, input().split())
+    arr = [int(x) for x in input().split()]
+
+    # (sum(arr[0:i+1])) + k -> min i
+    mp = {}
+
+    best_pos = -1
+    best_len = 0
+
+    cur_sum = 0
+    for j in range(len(arr)):
+        # add prev sum
+        target_sum = cur_sum + k
+        if target_sum not in mp:
+            mp[target_sum] = j
+
+        cur_sum += arr[j]
+        if cur_sum in mp:
+            i = mp[cur_sum]
+            new_len = j - i + 1
+            if new_len > best_len:
+                best_len = new_len
+                best_pos = i
+
+    print(best_pos, best_len)
 
 
 # print out input
@@ -59,7 +86,7 @@ def generate_input():
 
 if __name__ == "__main__":
     random.seed(42)
-    TEST_DIR = '.tests'
+    TEST_DIR = ".tests"
 
     print(f'creating "{TEST_DIR}"')
     os.makedirs(TEST_DIR, exist_ok=True)
@@ -83,7 +110,7 @@ if __name__ == "__main__":
             stdout.write(f"[test {test_id}] writing output file\n")
             with open(os.path.join(TEST_DIR, f"{test_id}.out"), "w+") as outfile:
                 sys.stdout = outfile
-                main()
+                solve()
 
             stdout.write(f"[test {test_id}] done\n")
             test_id += 1
