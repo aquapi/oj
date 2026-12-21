@@ -39,17 +39,12 @@ jobs:
       - name: Build
         run: zig build -Dtarget=${{ matrix.target }}
 
-      # each file needs a unique name: unarchived artifacts are named after the file
-      - name: Rename
-        run: |
-          ext=""
-          if [[ "${{ matrix.name }}" == windows-* ]]; then ext=".exe"; fi
-          mkdir -p dist
-          mv "zig-out/bin/test_runner$ext" "dist/test-runner-${{ matrix.name }}$ext"
+      - name: Build
+        run: zig build -Dtarget=${{ matrix.target }} -Dexe-name=test-runner-${{ matrix.name }}
 
       - uses: actions/upload-artifact@v7
         with:
-          path: test_runner/dist/test-runner-${{ matrix.name }}*
+          path: test_runner/zig-out/bin/test-runner-${{ matrix.name }}*
           archive: false
           if-no-files-found: error
 
