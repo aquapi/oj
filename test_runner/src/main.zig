@@ -26,23 +26,42 @@ var timeout: Io.Duration = undefined;
 
 var argv: ArrayList([:0]const u8) = .empty;
 
-var stats: EnumArray(Test.Result, atomic.Value(usize)) = .initFill(.init(0));
-var total_tests: atomic.Value(usize) = .init(0);
+var stats: struct {
+    typ: EnumArray(TestUnit.Result, usize) = .initFill(0),
+    total_tests: usize = 0,
+    mutex: Io.Mutex = .init,
 
-const Test = struct {
+    fn inc(self: *@This(), typ: TestUnit.Result) Io.Cancelable!void {
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+
+        self.typ.getPtr(typ).* += 1;
+        self.total_tests += 1;
+    }
+} = .{};
+
+const TestUnit = struct {
     const Self = @This();
 
     pub const Result = enum { AC, WA, TLE, ERR };
+    pub const InitError = mem.Allocator.Error || Io.File.OpenError;
+    pub const RunError = Io.Cancelable || Io.ConcurrentError || Io.Dir.Iterator.Error || InitError;
 
     arena: heap.ArenaAllocator,
     output_name: []const u8,
     input_file: Io.File,
     output_file: Io.File,
 
-    const InitError = mem.Allocator.Error || Io.File.OpenError;
-    fn init(self: *Self, input_name: []const u8) InitError!void {
-        errdefer gpa.destroy(self);
+    fn init(input_name: []const u8) InitError!*Self {
+        const ptr = try gpa.create(Self);
+        errdefer gpa.destroy(ptr);
 
+        try ptr.reinit(input_name);
+        return ptr;
+    }
+
+    // reuse current instance for new tests
+    fn reinit(self: *Self, input_name: []const u8) InitError!void {
         var arena: heap.ArenaAllocator = .init(gpa);
         errdefer arena.deinit();
 
@@ -59,69 +78,60 @@ const Test = struct {
         self.* = .{ .arena = arena, .output_name = output_name, .input_file = input_file, .output_file = output_file };
     }
 
-    const SelectResult = union(enum) {
-        done: anyerror!bool,
-        timeout: anyerror!void,
-    };
-    fn run(self: *Self) Io.Cancelable!void {
-        {
-            // only run if this scope is cancelled
-            errdefer {
-                self.input_file.close(io);
-                self.output_file.close(io);
+    fn run(self: *Self) RunError!void {
+        defer gpa.destroy(self);
 
-                self.arena.deinit();
+        next_test: while (true) {
+            {
+                defer {
+                    self.input_file.close(io);
+                    self.output_file.close(io);
+                    self.arena.deinit();
+                }
+
+                var result: Result = .ERR;
+
+                const SelectResult = union(enum) {
+                    done: anyerror!bool,
+                    timeout: anyerror!void,
+                };
+                var select_buf: [2]SelectResult = undefined;
+                var select: Io.Select(SelectResult) = .init(io, &select_buf);
+                defer select.cancelDiscard();
+
+                try select.concurrent(.done, test_runner.runUnit, .{ self.arena.allocator(), io, self.input_file, self.output_file, argv.items });
+                try select.concurrent(.timeout, Io.sleep, .{ io, timeout, .awake });
+
+                switch (try select.await()) {
+                    .done => |res| {
+                        result = blk: {
+                            break :blk if (res catch break :blk .ERR) .AC else .WA;
+                        };
+                    },
+                    .timeout => {
+                        result = .TLE;
+                    },
+                }
+
+                // only increase when run successfully
+                try stats.inc(result);
+                debug.print("{s} {s}\n", .{ @tagName(result), self.output_name[0 .. self.output_name.len - ".out".len] });
             }
 
-            var result: Result = .ERR;
+            // lock until next entry is found
+            {
+                try dir_iter.mutex.lock(io);
+                defer dir_iter.mutex.unlock(io);
 
-            var select_buf: [2]SelectResult = undefined;
-            var select: Io.Select(SelectResult) = .init(io, &select_buf);
-            defer select.cancelDiscard();
+                while (try dir_iter.iter.next(io)) |entry| {
+                    if (!mem.endsWith(u8, entry.name, ".in")) continue;
 
-            select.concurrent(.done, test_runner.runTest, .{ self.arena.allocator(), io, self.input_file, self.output_file, argv.items }) catch unreachable;
-            select.concurrent(.timeout, Io.sleep, .{ io, timeout, .awake }) catch unreachable;
+                    try self.reinit(entry.name);
+                    continue :next_test;
+                }
 
-            switch (try select.await()) {
-                .done => |res| {
-                    result = if (res catch return) .AC else .WA;
-                },
-                .timeout => {
-                    result = .TLE;
-                },
-            }
-
-            debug.print("{s} {s}\n", .{ @tagName(result), self.output_name[0 .. self.output_name.len - ".out".len] });
-            _ = stats.getPtr(result).fetchAdd(1, .acq_rel);
-            _ = total_tests.fetchAdd(1, .acq_rel);
-        }
-
-        // close this test resources and find a new test to run
-        self.input_file.close(io);
-        self.output_file.close(io);
-        self.arena.deinit();
-
-        // lock until next entry is found
-        // release the mutex on error.Canceled
-        {
-            try dir_iter.mutex.lock(io);
-            errdefer dir_iter.mutex.unlock(io);
-
-            while (dir_iter.iter.next(io) catch return error.Canceled) |entry| {
-                if (!mem.endsWith(u8, entry.name, ".in")) continue;
-
-                self.init(entry.name) catch return error.Canceled;
-
-                // manually unlock if successfully
-                dir_iter.mutex.unlock(io);
-
-                // don't double unlock the mutex
-                self.run() catch return;
                 return;
             }
-
-            // trigger errdefer
-            return error.Canceled;
         }
     }
 };
@@ -180,16 +190,17 @@ pub fn main(init: std.process.Init.Minimal) !void {
             if (try dir_iter.iter.next(io)) |entry| {
                 if (!mem.endsWith(u8, entry.name, ".in")) continue;
 
-                const ptr = try gpa.create(Test);
-                try Test.init(ptr, entry.name);
-
-                group.async(io, Test.run, .{ptr});
+                group.async(io, struct {
+                    pub fn run(unit: *TestUnit) void {
+                        unit.run() catch {};
+                    }
+                }.run, .{try TestUnit.init(entry.name)});
             } else break;
         }
     }
 
     try group.await(io);
 
-    try stdout.print("{d}/{d} {d}/{d}/{d}", .{ stats.get(.AC).raw, total_tests.raw, stats.get(.WA).raw, stats.get(.TLE).raw, stats.get(.ERR).raw });
+    try stdout.print("{d}/{d} {d}/{d}/{d}", .{ stats.typ.get(.AC), stats.total_tests, stats.typ.get(.WA), stats.typ.get(.TLE), stats.typ.get(.ERR) });
     try stdout.flush();
 }

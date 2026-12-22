@@ -11,13 +11,8 @@ fn trim(line: []const u8) []const u8 {
     return mem.trim(u8, line, &std.ascii.whitespace);
 }
 
-const ProcessResult = union(enum) {
-    exited: std.process.Child.WaitError!std.process.Child.Term,
-    timed_out: Io.Cancelable!void,
-};
-
 pub const TestError = Io.Cancelable || process.SpawnError || process.Child.WaitError || Io.Reader.StreamRemainingError;
-pub fn runTest(gpa: mem.Allocator, io: Io, input: Io.File, expected_output: Io.File, argv: []const []const u8) TestError!bool {
+pub fn runUnit(gpa: mem.Allocator, io: Io, input: Io.File, expected_output: Io.File, argv: []const []const u8) TestError!bool {
     var proc = try process.spawn(io, .{
         .argv = argv,
         .stdin = .{ .file = input },
