@@ -47,11 +47,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
         defer group.cancel(io);
 
         for (0..remaining_concurrency) |_| {
-            group.async(io, struct {
-                pub fn run(self: *TestRunner, gpa_: mem.Allocator, io_: Io) void {
+            const Runner = struct {
+                pub fn spawn(self: *TestRunner, gpa_: mem.Allocator, io_: Io) void {
                     self.spawn(gpa_, io_) catch {};
                 }
-            }.run, .{ &runner, gpa, io });
+            };
+
+            group.async(io, Runner.spawn, .{ &runner, gpa, io });
         }
 
         try group.await(io);
@@ -65,7 +67,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var stdout_buf: [1024]u8 = undefined;
     var stdout_writer = Io.File.stdout().writer(io, &stdout_buf);
     const stdout = &stdout_writer.interface;
-    defer stdout.flush() catch {};
 
     try stdout.print("{d}/{d} {d}/{d}/{d}", .{ stats.get(.AC), runner.results.items.len, stats.get(.WA), stats.get(.TLE), stats.get(.ERR) });
+    try stdout.flush();
 }

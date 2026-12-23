@@ -78,6 +78,12 @@ argv: []const []const u8,
 results_mutex: Io.Mutex = .init,
 results: ArrayList(struct { name: []const u8, value: Result }) = .empty,
 
+pub fn deinit(self: Self, gpa: mem.Allocator) void {
+    for (self.results.items) |result|
+        gpa.free(result.name);
+    self.results.deinit(gpa);
+}
+
 pub const SpawnError = Io.Cancelable || Io.File.OpenError || Io.ConcurrentError || Io.Dir.Iterator.Error || mem.Allocator.Error;
 pub fn spawn(self: *Self, gpa: mem.Allocator, io: Io) SpawnError!void {
     const dir = self.dir;
@@ -85,9 +91,8 @@ pub fn spawn(self: *Self, gpa: mem.Allocator, io: Io) SpawnError!void {
     const timeout = self.timeout;
     const argv = self.argv;
 
-    var name: []const u8 = undefined;
-
     while (true) {
+        var name: []const u8 = undefined;
         {
             // lock until next entry is found
             try self.dir_iter_mutex.lock(io);
@@ -99,6 +104,7 @@ pub fn spawn(self: *Self, gpa: mem.Allocator, io: Io) SpawnError!void {
                 break;
             } else return;
         }
+        errdefer gpa.free(name);
 
         var arena: heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
@@ -135,14 +141,13 @@ pub fn spawn(self: *Self, gpa: mem.Allocator, io: Io) SpawnError!void {
             },
         }
 
-        {
-            try self.results_mutex.lock(io);
-            defer self.results_mutex.unlock(io);
+        // add to results
+        try self.results_mutex.lock(io);
+        defer self.results_mutex.unlock(io);
 
-            if (lib_options.debug_log)
-                debug.print("{s} {s}\n", .{ @tagName(result), name });
+        if (lib_options.debug_log)
+            debug.print("{s} {s}\n", .{ @tagName(result), name });
 
-            try self.results.append(gpa, .{ .name = name, .value = result });
-        }
+        try self.results.append(gpa, .{ .name = name, .value = result });
     }
 }
