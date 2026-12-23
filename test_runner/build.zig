@@ -4,16 +4,15 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const zio = b.dependency("zio", .{
-        .target = target,
-        .optimize = optimize,
-    });
-    const zio_mod = zio.module("zio");
-
     const mod = b.addModule("test_runner", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
     });
+    {
+        const options = b.addOptions();
+        options.addOption(bool, "debug_log", b.option(bool, "debug-log", "Enable debug logs (defaults to true)") orelse true);
+        mod.addOptions("lib_options", options);
+    }
 
     const lib = b.addLibrary(.{
         .name = "test-runner",
@@ -28,7 +27,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{ .{ .name = "test_runner", .module = mod }, .{ .name = "zio", .module = zio_mod } },
+            .imports = &.{.{ .name = "test_runner", .module = mod }},
         }),
     });
     b.installArtifact(exe);

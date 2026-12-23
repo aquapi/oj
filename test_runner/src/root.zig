@@ -1,18 +1,17 @@
 const std = @import("std");
 const Io = std.Io;
+const ArrayList = std.ArrayList;
 const mem = std.mem;
+const heap = std.heap;
 const process = std.process;
 const debug = std.debug;
 const atomic = std.atomic;
 
+const lib_options = @import("lib_options");
+
 const Self = @This();
 
-fn trim(line: []const u8) []const u8 {
-    return mem.trim(u8, line, &std.ascii.whitespace);
-}
-
-pub const TestError = Io.Cancelable || process.SpawnError || process.Child.WaitError || Io.Reader.StreamRemainingError;
-pub fn runUnit(gpa: mem.Allocator, io: Io, input: Io.File, expected_output: Io.File, argv: []const []const u8) TestError!bool {
+pub fn run(gpa: mem.Allocator, io: Io, input: Io.File, expected_output: Io.File, argv: []const []const u8) (Io.Cancelable || process.SpawnError || process.Child.WaitError || Io.Reader.StreamRemainingError)!bool {
     var proc = try process.spawn(io, .{
         .argv = argv,
         .stdin = .{ .file = input },
@@ -53,11 +52,97 @@ pub fn runUnit(gpa: mem.Allocator, io: Io, input: Io.File, expected_output: Io.F
             r2.toss(1);
 
         // r1_ended and r2_ended should have the same state to continue
-        if (r1_ended ^ r2_ended or !mem.eql(u8, trim(w1.written()), trim(w2.written())))
+        if (r1_ended ^ r2_ended or !mem.eql(
+            u8,
+            mem.trim(u8, w1.written(), &std.ascii.whitespace),
+            mem.trim(u8, w2.written(), &std.ascii.whitespace),
+        ))
             return false;
 
         // both stream ended
         if (r1_ended)
             return (try proc.wait(io)).success();
+    }
+}
+
+pub const Result = enum { AC, WA, TLE, ERR };
+
+dir: Io.Dir,
+
+dir_iter: Io.Dir.Iterator,
+dir_iter_mutex: Io.Mutex = .init,
+
+timeout: Io.Duration,
+argv: []const []const u8,
+
+results_mutex: Io.Mutex = .init,
+results: ArrayList(struct { name: []const u8, value: Result }) = .empty,
+
+pub const SpawnError = Io.Cancelable || Io.File.OpenError || Io.ConcurrentError || Io.Dir.Iterator.Error || mem.Allocator.Error;
+pub fn spawn(self: *Self, gpa: mem.Allocator, io: Io) SpawnError!void {
+    const dir = self.dir;
+
+    const timeout = self.timeout;
+    const argv = self.argv;
+
+    var name: []const u8 = undefined;
+
+    while (true) {
+        {
+            // lock until next entry is found
+            try self.dir_iter_mutex.lock(io);
+            defer self.dir_iter_mutex.unlock(io);
+
+            while (try self.dir_iter.next(io)) |entry| {
+                if (!mem.endsWith(u8, entry.name, ".in")) continue;
+                name = try gpa.dupe(u8, entry.name[0 .. entry.name.len - ".in".len]);
+                break;
+            } else return;
+        }
+
+        var arena: heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const arena_gpa = arena.allocator();
+
+        const input_file = try dir.openFile(io, try arena_gpa.print("{s}.in", .{name}), .{});
+        defer input_file.close(io);
+
+        const output_file = try dir.openFile(io, try arena_gpa.print("{s}.out", .{name}), .{});
+        defer output_file.close(io);
+
+        // run
+        var result: Result = .ERR;
+
+        const SelectResult = union(enum) {
+            done: anyerror!bool,
+            timeout: anyerror!void,
+        };
+        var select_buf: [2]SelectResult = undefined;
+        var select: Io.Select(SelectResult) = .init(io, &select_buf);
+        defer select.cancelDiscard();
+
+        try select.concurrent(.done, run, .{ arena_gpa, io, input_file, output_file, argv });
+        try select.concurrent(.timeout, Io.sleep, .{ io, timeout, .awake });
+
+        switch (try select.await()) {
+            .done => |res| {
+                result = blk: {
+                    break :blk if (res catch break :blk .ERR) .AC else .WA;
+                };
+            },
+            .timeout => {
+                result = .TLE;
+            },
+        }
+
+        {
+            try self.results_mutex.lock(io);
+            defer self.results_mutex.unlock(io);
+
+            if (lib_options.debug_log)
+                debug.print("{s} {s}\n", .{ @tagName(result), name });
+
+            try self.results.append(gpa, .{ .name = name, .value = result });
+        }
     }
 }
