@@ -15,17 +15,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const gpa = heap.smp_allocator;
 
     // var io_runtime: Io.Evented = undefined;
-    // try io_runtime.init(gpa, .{});
+    // try io_runtime.init(gpa, .{ .backing_allocator_needs_mutex = false });
     //  defer io_runtime.deinit();
 
-    var io_runtime = Io.Threaded.init(gpa, .{});
+    var io_runtime: Io.Threaded = .init(gpa, .{});
     defer io_runtime.deinit();
     const io = io_runtime.io();
-
-    var stdout_buf: [1024]u8 = undefined;
-    var stdout_writer = Io.File.stdout().writer(io, &stdout_buf);
-    const stdout = &stdout_writer.interface;
-    defer stdout.flush() catch {};
 
     var args = try init.args.iterateAllocator(gpa);
     _ = args.skip();
@@ -45,25 +40,32 @@ pub fn main(init: std.process.Init.Minimal) !void {
     try argv.append(gpa, args.next() orelse return error.MissingTestCommand);
     while (args.next()) |arg| try argv.append(gpa, arg);
 
+    // run
     var runner: TestRunner = .{ .argv = argv.items, .dir = dir, .dir_iter = dir.iterateAssumeFirstIteration(), .timeout = timeout };
+    {
+        var group: Io.Group = .init;
+        defer group.cancel(io);
 
-    var group: Io.Group = .init;
-    defer group.cancel(io);
+        for (0..remaining_concurrency) |_| {
+            group.async(io, struct {
+                pub fn run(self: *TestRunner, gpa_: mem.Allocator, io_: Io) void {
+                    self.spawn(gpa_, io_) catch {};
+                }
+            }.run, .{ &runner, gpa, io });
+        }
 
-    for (0..remaining_concurrency) |_| {
-        group.async(io, struct {
-            pub fn run(self: *TestRunner, gpa_: mem.Allocator, io_: Io) void {
-                self.spawn(gpa_, io_) catch {};
-            }
-        }.run, .{ &runner, gpa, io });
+        try group.await(io);
     }
 
-    try group.await(io);
-
+    // output stuff
     var stats: EnumArray(TestRunner.Result, usize) = .initFill(0);
-    for (runner.results.items) |res| {
+    for (runner.results.items) |res|
         stats.getPtr(res.value).* += 1;
-    }
+
+    var stdout_buf: [1024]u8 = undefined;
+    var stdout_writer = Io.File.stdout().writer(io, &stdout_buf);
+    const stdout = &stdout_writer.interface;
+    defer stdout.flush() catch {};
 
     try stdout.print("{d}/{d} {d}/{d}/{d}", .{ stats.get(.AC), runner.results.items.len, stats.get(.WA), stats.get(.TLE), stats.get(.ERR) });
 }

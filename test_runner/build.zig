@@ -16,7 +16,7 @@ pub fn build(b: *std.Build) void {
 
     const lib = b.addLibrary(.{
         .name = "test-runner",
-        .linkage = .static, // .dynamic for shared library
+        .linkage = .static,
         .root_module = mod,
     });
     b.installArtifact(lib);
