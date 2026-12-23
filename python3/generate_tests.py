@@ -46,7 +46,7 @@ def generate_input():
         for i in arr:
             print(i, end=" ")
 
-    # 30 easy tests
+    # 50 easy tests
     create_test([1, 2, 3, -2, 1, 4], 5)
     yield
 
@@ -56,28 +56,34 @@ def generate_input():
     create_test([5, 6, -2, -3, -7], 10)
     yield
 
-    for _ in range(27):
+    for _ in range(47):
         create_test(
             [
-                # -1000 <= arr[i] <= 1000
                 random.randrange(-1000, 1001)
                 for _ in range(
-                    # 50 <= n <= 1000
                     random.randrange(50, 1001)
                 )
             ]
         )
         yield
 
-    # 20 hard tests
-    for _ in range(20):
+    for _ in range(40):
         create_test(
             [
-                # -100000 <= arr[i] <= 100000
+                random.randrange(-10000, 10001)
+                for _ in range(
+                    random.randrange(10000, 50000)
+                )
+            ]
+        )
+        yield
+
+    for _ in range(10):
+        create_test(
+            [
                 random.randrange(-100000, 100001)
                 for _ in range(
-                    # 10000 <= n <= 500000
-                    random.randrange(10000, 500001)
+                    random.randrange(100000, 500001)
                 )
             ]
         )

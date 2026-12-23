@@ -16,10 +16,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     // var io_runtime: Io.Evented = undefined;
     // try io_runtime.init(gpa, .{ .backing_allocator_needs_mutex = false });
-    //  defer io_runtime.deinit();
+    // defer io_runtime.deinit();
 
     var io_runtime: Io.Threaded = .init(gpa, .{});
     defer io_runtime.deinit();
+
     const io = io_runtime.io();
 
     var args = try init.args.iterateAllocator(gpa);
@@ -48,8 +49,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
         for (0..remaining_concurrency) |_| {
             const Runner = struct {
-                pub fn spawn(self: *TestRunner, gpa_: mem.Allocator, io_: Io) void {
-                    self.spawn(gpa_, io_) catch {};
+                pub fn spawn(test_runner: *TestRunner, gpa_: mem.Allocator, io_: Io) void {
+                    test_runner.spawn(gpa_, io_) catch {};
                 }
             };
 
