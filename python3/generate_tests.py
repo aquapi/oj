@@ -47,6 +47,9 @@ def generate_input():
             print(i, end=" ")
 
     # 50 easy tests
+    create_test([5, 1, 1, 1], 5)
+    yield
+
     create_test([1, 2, 3, -2, 1, 4], 5)
     yield
 
@@ -56,7 +59,7 @@ def generate_input():
     create_test([5, 6, -2, -3, -7], 10)
     yield
 
-    for _ in range(47):
+    for _ in range(46):
         create_test(
             [
                 random.randrange(-1000, 1001)
