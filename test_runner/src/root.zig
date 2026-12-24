@@ -18,7 +18,7 @@ pub const Judge = struct {
 
     pub fn compareDefault(_: *anyopaque, gpa: mem.Allocator, io: Io, output: Io.File, expected_output: Io.File) anyerror!bool {
         // read process output
-        var r1_buf: [1024]u8 = undefined;
+        var r1_buf: [4096]u8 = undefined;
         var r1_reader = output.reader(io, &r1_buf);
         const r1 = &r1_reader.interface;
 
@@ -26,7 +26,7 @@ pub const Judge = struct {
         defer w1.deinit();
 
         // read file output
-        var r2_buf: [1024]u8 = undefined;
+        var r2_buf: [4096]u8 = undefined;
         var r2_reader = expected_output.reader(io, &r2_buf);
         const r2 = &r2_reader.interface;
 
@@ -65,7 +65,7 @@ pub const Judge = struct {
     }
 
     /// Run judge on child process output.
-    pub fn child_process(self: Judge, gpa: mem.Allocator, io: Io, child: *process.Child, expected_output: Io.File) anyerror!bool {
+    pub fn childProcess(self: Judge, gpa: mem.Allocator, io: Io, child: *process.Child, expected_output: Io.File) anyerror!bool {
         return try self.vtable.compare(self.ptr, gpa, io, child.stdout.?, expected_output) and switch (try child.wait(io)) {
             .exited => |code| code == 0,
             else => false,
@@ -92,26 +92,38 @@ pub fn deinit(self: *Self, gpa: mem.Allocator) void {
     self.results.deinit(gpa);
 }
 
+pub fn nextEntry(self: *Self, gpa: mem.Allocator, io: Io) (Io.Cancelable || Io.Dir.Iterator.Error || mem.Allocator.Error)!?[]const u8 {
+    try self.dir_iter_mutex.lock(io);
+    defer self.dir_iter_mutex.unlock(io);
+
+    while (try self.dir_iter.next(io)) |entry| {
+        if (entry.kind != .file or !mem.endsWith(u8, entry.name, ".in")) continue;
+        return try gpa.dupe(u8, entry.name[0 .. entry.name.len - ".in".len]);
+    } else return null;
+}
+
+pub fn collectResult(self: *Self, gpa: mem.Allocator, io: Io, name: []const u8, result: Result) (Io.Cancelable || mem.Allocator.Error)!void {
+    try self.results_mutex.lock(io);
+    defer self.results_mutex.unlock(io);
+
+    if (lib_options.debug_log)
+        debug.print("{s} {s}\n", .{ @tagName(result), name });
+
+    try self.results.append(gpa, .{ .name = name, .value = result });
+}
+
 pub const SpawnError = Io.Cancelable || Io.File.OpenError || Io.ConcurrentError || Io.Dir.Iterator.Error || process.SpawnError || mem.Allocator.Error;
+
+/// Run the target program and collect the result.
+///
+/// The passed allocator must be thread-safe.
 pub fn spawn(self: *Self, gpa: mem.Allocator, io: Io, judge: Judge) SpawnError!void {
     const dir = self.dir;
 
     const timeout = self.timeout;
     const argv = self.argv;
 
-    while (true) {
-        var name: []const u8 = undefined;
-        {
-            // lock until next entry is found
-            try self.dir_iter_mutex.lock(io);
-            defer self.dir_iter_mutex.unlock(io);
-
-            while (try self.dir_iter.next(io)) |entry| {
-                if (!mem.endsWith(u8, entry.name, ".in")) continue;
-                name = try gpa.dupe(u8, entry.name[0 .. entry.name.len - ".in".len]);
-                break;
-            } else return;
-        }
+    while (try self.nextEntry(gpa, io)) |name| {
         errdefer gpa.free(name);
 
         var arena: heap.ArenaAllocator = .init(gpa);
@@ -124,43 +136,27 @@ pub fn spawn(self: *Self, gpa: mem.Allocator, io: Io, judge: Judge) SpawnError!v
         const output_file = try dir.openFile(io, try arena_gpa.print("{s}.out", .{name}), .{});
         defer output_file.close(io);
 
-        // run
-        var result: Result = .ERR;
+        var child = try process.spawn(io, .{ .argv = argv, .stdin = .{ .file = input_file }, .stdout = .pipe, .stderr = .ignore });
+        defer child.kill(io);
 
-        {
-            var child = try process.spawn(io, .{ .argv = argv, .stdin = .{ .file = input_file }, .stdout = .pipe, .stderr = .ignore });
-            defer child.kill(io);
+        const SelectResult = union(enum) {
+            done: anyerror!bool,
+            timeout: anyerror!void,
+        };
+        var select_buf: [2]SelectResult = undefined;
+        var select: Io.Select(SelectResult) = .init(io, &select_buf);
+        defer select.cancelDiscard();
 
-            const SelectResult = union(enum) {
-                done: anyerror!bool,
-                timeout: anyerror!void,
-            };
-            var select_buf: [2]SelectResult = undefined;
-            var select: Io.Select(SelectResult) = .init(io, &select_buf);
-            defer select.cancelDiscard();
+        try select.concurrent(.done, Judge.childProcess, .{ judge, arena_gpa, io, &child, output_file });
+        try select.concurrent(.timeout, Io.sleep, .{ io, timeout, .awake });
 
-            try select.concurrent(.done, Judge.child_process, .{ judge, arena_gpa, io, &child, output_file });
-            try select.concurrent(.timeout, Io.sleep, .{ io, timeout, .awake });
-
-            switch (try select.await()) {
-                .done => |res| {
-                    result = blk: {
-                        break :blk if (res catch break :blk .ERR) .AC else .WA;
-                    };
-                },
-                .timeout => {
-                    result = .TLE;
-                },
-            }
-        }
-
-        // add to results
-        try self.results_mutex.lock(io);
-        defer self.results_mutex.unlock(io);
-
-        if (lib_options.debug_log)
-            debug.print("{s} {s}\n", .{ @tagName(result), name });
-
-        try self.results.append(gpa, .{ .name = name, .value = result });
+        try self.collectResult(gpa, io, name, blk: switch (try select.await()) {
+            .done => |res| {
+                break :blk if (res catch break :blk .ERR) .AC else .WA;
+            },
+            .timeout => {
+                break :blk .TLE;
+            },
+        });
     }
 }
