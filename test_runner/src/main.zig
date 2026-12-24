@@ -34,7 +34,7 @@ pub fn main(init: std.process.Init) !void {
     while (args.next()) |arg| try argv.append(arena_gpa, arg);
 
     // run
-    const evaluator: TestRunner.Evaluator = .initDefault();
+    const judge: TestRunner.Judge = .initDefault();
 
     var runner: TestRunner = .{ .argv = argv.items, .dir = dir, .dir_iter = dir.iterateAssumeFirstIteration(), .timeout = timeout };
     defer runner.deinit(gpa);
@@ -45,12 +45,12 @@ pub fn main(init: std.process.Init) !void {
 
         for (0..remaining_concurrency) |_| {
             const Runner = struct {
-                pub fn spawn(test_runner: *TestRunner, gpa_: mem.Allocator, io_: Io, evaluator_: TestRunner.Evaluator) void {
-                    test_runner.spawn(gpa_, io_, evaluator_) catch {};
+                pub fn spawn(test_runner: *TestRunner, gpa_: mem.Allocator, io_: Io, judge_: TestRunner.Judge) void {
+                    test_runner.spawn(gpa_, io_, judge_) catch {};
                 }
             };
 
-            group.async(io, Runner.spawn, .{ &runner, gpa, io, evaluator });
+            try group.concurrent(io, Runner.spawn, .{ &runner, gpa, io, judge });
         }
 
         try group.await(io);

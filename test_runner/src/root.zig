@@ -14,20 +14,12 @@ const Self = @This();
 pub const Judge = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
-    pub const VTable = struct { run: *const fn (*anyopaque, gpa: mem.Allocator, io: Io, input: Io.File, expected_output: Io.File, argv: []const []const u8) anyerror!bool };
+    pub const VTable = struct { compare: *const fn (*anyopaque, gpa: mem.Allocator, io: Io, output: Io.File, expected_output: Io.File) anyerror!bool };
 
-    pub fn runDefault(_: *anyopaque, gpa: mem.Allocator, io: Io, input: Io.File, expected_output: Io.File, argv: []const []const u8) (Io.Cancelable || process.SpawnError || process.Child.WaitError || Io.Reader.StreamRemainingError)!bool {
-        var proc = try process.spawn(io, .{
-            .argv = argv,
-            .stdin = .{ .file = input },
-            .stdout = .pipe,
-            .stderr = .ignore,
-        });
-        defer proc.kill(io);
-
+    pub fn compareDefault(_: *anyopaque, gpa: mem.Allocator, io: Io, output: Io.File, expected_output: Io.File) anyerror!bool {
         // read process output
         var r1_buf: [1024]u8 = undefined;
-        var r1_reader = proc.stdout.?.reader(io, &r1_buf);
+        var r1_reader = output.reader(io, &r1_buf);
         const r1 = &r1_reader.interface;
 
         var w1: Io.Writer.Allocating = .init(gpa);
@@ -65,19 +57,19 @@ pub const Judge = struct {
                 return false;
 
             // both stream ended
-            if (r1_ended)
-                return switch (try proc.wait(io)) {
-                    .exited => |code| code == 0,
-                    else => false,
-                };
+            if (r1_ended) return true;
         }
     }
     pub fn initDefault() Judge {
-        return .{ .ptr = undefined, .vtable = &.{ .run = runDefault } };
+        return .{ .ptr = undefined, .vtable = &.{ .compare = compareDefault } };
     }
 
-    pub fn run(self: Judge, gpa: mem.Allocator, io: Io, input: Io.File, expected_output: Io.File, argv: []const []const u8) anyerror!bool {
-        return self.vtable.run(self.ptr, gpa, io, input, expected_output, argv);
+    /// Run judge on child process output.
+    pub fn child_process(self: Judge, gpa: mem.Allocator, io: Io, child: *process.Child, expected_output: Io.File) anyerror!bool {
+        return try self.vtable.compare(self.ptr, gpa, io, child.stdout.?, expected_output) and switch (try child.wait(io)) {
+            .exited => |code| code == 0,
+            else => false,
+        };
     }
 };
 
@@ -100,8 +92,8 @@ pub fn deinit(self: *Self, gpa: mem.Allocator) void {
     self.results.deinit(gpa);
 }
 
-pub const SpawnError = Io.Cancelable || Io.File.OpenError || Io.ConcurrentError || Io.Dir.Iterator.Error || mem.Allocator.Error;
-pub fn spawn(self: *Self, gpa: mem.Allocator, io: Io, evaluator: Judge) SpawnError!void {
+pub const SpawnError = Io.Cancelable || Io.File.OpenError || Io.ConcurrentError || Io.Dir.Iterator.Error || process.SpawnError || mem.Allocator.Error;
+pub fn spawn(self: *Self, gpa: mem.Allocator, io: Io, judge: Judge) SpawnError!void {
     const dir = self.dir;
 
     const timeout = self.timeout;
@@ -135,26 +127,31 @@ pub fn spawn(self: *Self, gpa: mem.Allocator, io: Io, evaluator: Judge) SpawnErr
         // run
         var result: Result = .ERR;
 
-        const SelectResult = union(enum) {
-            done: anyerror!bool,
-            timeout: anyerror!void,
-        };
-        var select_buf: [2]SelectResult = undefined;
-        var select: Io.Select(SelectResult) = .init(io, &select_buf);
-        defer select.cancelDiscard();
+        {
+            var child = try process.spawn(io, .{ .argv = argv, .stdin = .{ .file = input_file }, .stdout = .pipe, .stderr = .ignore });
+            defer child.kill(io);
 
-        try select.concurrent(.done, Judge.run, .{ evaluator, arena_gpa, io, input_file, output_file, argv });
-        try select.concurrent(.timeout, Io.sleep, .{ io, timeout, .awake });
+            const SelectResult = union(enum) {
+                done: anyerror!bool,
+                timeout: anyerror!void,
+            };
+            var select_buf: [2]SelectResult = undefined;
+            var select: Io.Select(SelectResult) = .init(io, &select_buf);
+            defer select.cancelDiscard();
 
-        switch (try select.await()) {
-            .done => |res| {
-                result = blk: {
-                    break :blk if (res catch break :blk .ERR) .AC else .WA;
-                };
-            },
-            .timeout => {
-                result = .TLE;
-            },
+            try select.concurrent(.done, Judge.child_process, .{ judge, arena_gpa, io, &child, output_file });
+            try select.concurrent(.timeout, Io.sleep, .{ io, timeout, .awake });
+
+            switch (try select.await()) {
+                .done => |res| {
+                    result = blk: {
+                        break :blk if (res catch break :blk .ERR) .AC else .WA;
+                    };
+                },
+                .timeout => {
+                    result = .TLE;
+                },
+            }
         }
 
         // add to results
