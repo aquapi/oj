@@ -61,7 +61,10 @@ pub fn run(gpa: mem.Allocator, io: Io, input: Io.File, expected_output: Io.File,
 
         // both stream ended
         if (r1_ended)
-            return (try proc.wait(io)).success();
+            return switch (try proc.wait(io)) {
+                .exited => |code| code == 0,
+                else => false,
+            };
     }
 }
 
@@ -78,7 +81,7 @@ argv: []const []const u8,
 results_mutex: Io.Mutex = .init,
 results: ArrayList(struct { name: []const u8, value: Result }) = .empty,
 
-pub fn deinit(self: Self, gpa: mem.Allocator) void {
+pub fn deinit(self: *Self, gpa: mem.Allocator) void {
     for (self.results.items) |result|
         gpa.free(result.name);
     self.results.deinit(gpa);

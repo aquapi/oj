@@ -10,20 +10,12 @@ const ArrayList = std.ArrayList;
 
 const TestRunner = @import("test_runner");
 
-pub fn main(init: std.process.Init.Minimal) !void {
-    // init resources
-    const gpa = heap.smp_allocator;
+pub fn main(init: std.process.Init) !void {
+    const gpa = init.gpa;
+    const io = init.io;
+    const arena_gpa = init.arena.allocator();
 
-    // var io_runtime: Io.Evented = undefined;
-    // try io_runtime.init(gpa, .{ .backing_allocator_needs_mutex = false });
-    // defer io_runtime.deinit();
-
-    var io_runtime: Io.Threaded = .init(gpa, .{});
-    defer io_runtime.deinit();
-
-    const io = io_runtime.io();
-
-    var args = try init.args.iterateAllocator(gpa);
+    var args = try init.minimal.args.iterateAllocator(arena_gpa);
     _ = args.skip();
 
     // test directory
@@ -38,11 +30,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     // run command
     var argv: ArrayList([:0]const u8) = .empty;
-    try argv.append(gpa, args.next() orelse return error.MissingTestCommand);
-    while (args.next()) |arg| try argv.append(gpa, arg);
+    try argv.append(arena_gpa, args.next() orelse return error.MissingTestCommand);
+    while (args.next()) |arg| try argv.append(arena_gpa, arg);
 
     // run
     var runner: TestRunner = .{ .argv = argv.items, .dir = dir, .dir_iter = dir.iterateAssumeFirstIteration(), .timeout = timeout };
+    defer runner.deinit(gpa);
+
     {
         var group: Io.Group = .init;
         defer group.cancel(io);
