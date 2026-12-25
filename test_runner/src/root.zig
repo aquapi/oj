@@ -64,9 +64,13 @@ pub const Judge = struct {
         return .{ .ptr = undefined, .vtable = &.{ .compare = compareDefault } };
     }
 
+    pub fn compare(self: Judge, gpa: mem.Allocator, io: Io, output: Io.File, expected_output: Io.File) anyerror!bool {
+        return try self.vtable.compare(self.ptr, gpa, io, output, expected_output);
+    }
+
     /// Run judge on child process output.
     pub fn childProcess(self: Judge, gpa: mem.Allocator, io: Io, child: *process.Child, expected_output: Io.File) anyerror!bool {
-        return try self.vtable.compare(self.ptr, gpa, io, child.stdout.?, expected_output) and switch (try child.wait(io)) {
+        return try self.compare(gpa, io, child.stdout.?, expected_output) and switch (try child.wait(io)) {
             .exited => |code| code == 0,
             else => false,
         };
